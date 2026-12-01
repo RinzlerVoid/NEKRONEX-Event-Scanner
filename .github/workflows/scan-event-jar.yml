@@ -33,18 +33,30 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam python3
-          sudo systemctl stop clamav-freshclam.service 2>/dev/null || true
+          sudo apt-get install -y --no-install-recommends clamav python3 python3-venv
           clamscan --version
-          freshclam --version
 
-      - name: Restore public ClamAV signature cache
+      - name: Prepare Cisco Talos CVD-Update
+        shell: bash
+        run: |
+          set -euo pipefail
+          VENV="$RUNNER_TEMP/nekronex-cvd-venv"
+          python3 -m venv "$VENV"
+          "$VENV/bin/python" -m pip install --disable-pip-version-check --no-input --no-cache-dir "cvdupdate==1.2.0"
+          mkdir -p "$RUNNER_TEMP/nekronex-cvdupdate-home"
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+          echo "HOME=$RUNNER_TEMP/nekronex-cvdupdate-home" >> "$GITHUB_ENV"
+
+      - name: Restore CVD database and updater cooldown cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.2.3
         with:
-          path: ${{ runner.temp }}/nekronex-clamav-db
+          path: |
+            ${{ runner.temp }}/nekronex-clamav-db
+            ${{ runner.temp }}/nekronex-cvdupdate-home/.cvdupdate
           key: nekronex-clamav-db-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             nekronex-clamav-db-${{ runner.os }}-
+          save-always: true
 
       - name: Download, validate, and scan quarantined JAR
         shell: bash

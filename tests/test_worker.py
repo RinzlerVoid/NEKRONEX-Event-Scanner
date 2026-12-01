@@ -90,26 +90,66 @@ class WorkerTests(unittest.TestCase):
                         destination,
                     )
 
-    def test_freshclam_uses_runner_owned_database_configuration(self):
+    def test_cvdupdate_configures_persistent_database_and_requires_core_signatures(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             database_dir = Path(temp_dir) / "nekronex-clamav-db"
-            seen = {}
+            calls = []
 
             def fake_run(command, **kwargs):
-                seen["command"] = command
-                config_path = Path(command[1].split("=", 1)[1])
-                config_text = config_path.read_text(encoding="utf-8")
-                self.assertIn(f"DatabaseDirectory {database_dir}", config_text)
-                self.assertIn("DatabaseMirror database.clamav.net", config_text)
-                self.assertNotIn("DatabaseOwner", config_text)
-                database_dir.mkdir(parents=True, exist_ok=True)
-                (database_dir / "main.cvd").write_bytes(b"signature-cache-fixture")
+                calls.append(command)
+                if command[1] == "update":
+                    database_dir.mkdir(parents=True, exist_ok=True)
+                    (database_dir / "main.cvd").write_bytes(b"main-signature-fixture")
+                    (database_dir / "daily.cvd").write_bytes(b"daily-signature-fixture")
+                return type("Result", (), {"returncode": 0, "stdout": "up to date", "stderr": ""})()
+
+            with patch("scanner.worker.shutil.which", return_value="/venv/bin/cvd"), patch("scanner.worker._run_checked", side_effect=fake_run):
+                update_signatures(database_dir)
+
+            self.assertEqual(calls[0], ["/venv/bin/cvd", "config", "set", "--dbs-directory", str(database_dir)])
+            self.assertEqual(calls[1], ["/venv/bin/cvd", "update"])
+
+    def test_cvdupdate_fails_closed_when_main_or_daily_database_is_missing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_dir = Path(temp_dir) / "nekronex-clamav-db"
+
+            def fake_run(command, **kwargs):
+                if command[1] == "update":
+                    database_dir.mkdir(parents=True, exist_ok=True)
+                    (database_dir / "main.cvd").write_bytes(b"main-signature-fixture")
                 return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-            with patch("scanner.worker.shutil.which", return_value="/usr/bin/freshclam"), patch("scanner.worker._run_checked", side_effect=fake_run):
+            with patch("scanner.worker.shutil.which", return_value="/venv/bin/cvd"), patch("scanner.worker._run_checked", side_effect=fake_run):
+                with self.assertRaises(WorkerError):
+                    update_signatures(database_dir)
+
+    def test_cvdupdate_rate_limit_uses_recent_cached_signatures(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_dir = Path(temp_dir) / "nekronex-clamav-db"
+            database_dir.mkdir(parents=True)
+            (database_dir / "main.cvd").write_bytes(b"main-signature-fixture")
+            (database_dir / "daily.cvd").write_bytes(b"daily-signature-fixture")
+
+            def fake_run(command, **kwargs):
+                if command[1] == "update":
+                    return type("Result", (), {"returncode": 1, "stdout": "", "stderr": "HTTP 429 Too Many Requests"})()
+                return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+            with patch("scanner.worker.shutil.which", return_value="/venv/bin/cvd"), patch("scanner.worker._run_checked", side_effect=fake_run):
                 update_signatures(database_dir)
-            self.assertEqual(seen["command"][0], "/usr/bin/freshclam")
-            self.assertFalse((database_dir.parent / "nekronex-freshclam.conf").exists())
+
+    def test_cvdupdate_rate_limit_without_cache_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_dir = Path(temp_dir) / "nekronex-clamav-db"
+
+            def fake_run(command, **kwargs):
+                if command[1] == "update":
+                    return type("Result", (), {"returncode": 1, "stdout": "", "stderr": "HTTP 429 Too Many Requests"})()
+                return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+            with patch("scanner.worker.shutil.which", return_value="/venv/bin/cvd"), patch("scanner.worker._run_checked", side_effect=fake_run):
+                with self.assertRaisesRegex(WorkerError, "CVDUPDATE_RATE_LIMITED"):
+                    update_signatures(database_dir)
 
     def test_eicar_self_test_requires_exact_eicar_signature(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -124,6 +164,15 @@ class WorkerTests(unittest.TestCase):
             ):
                 with self.assertRaises(WorkerError):
                     run_eicar_self_test(Path(temp_dir))
+
+    def test_healthcheck_runs_signature_version_and_eicar_stages(self):
+        from scanner.worker import run_healthcheck
+        with patch("scanner.worker.update_signatures") as update, patch(
+            "scanner.worker.read_clamav_versions", return_value=("1.5.4", "28197")
+        ), patch("scanner.worker.run_eicar_self_test") as eicar:
+            self.assertEqual(run_healthcheck(), 0)
+        update.assert_called_once()
+        eicar.assert_called_once()
 
     def test_clamav_subprocesses_never_receive_worker_secrets(self):
         fake_result = type("Result", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()

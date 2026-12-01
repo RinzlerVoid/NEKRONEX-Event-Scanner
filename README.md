@@ -19,8 +19,10 @@ are deleted from the runner when the job ends.
    `NEKRONEX_EVENT_WORKER_TOKEN` plus the one-run `worker_ref`, downloads the
    private quarantine stream,
    checks the SHA-256 and byte count, validates the JAR's ZIP structure and
-   loader metadata, refreshes ClamAV signatures, executes an EICAR self-test,
-   and scans the actual JAR.
+   loader metadata, refreshes ClamAV signatures with Cisco Talos CVD-Update,
+   executes an EICAR self-test, and scans the actual JAR. The CVD database and
+   updater cooldown state are cached by GitHub Actions; the cache is saved even
+   when a later scan stage fails.
 5. The runner posts only a verdict, digest, byte count, loader, engine version,
    signature database version, and each part's SHA-256. Supabase independently hashes every stored
    part, compares the final digest/size/loader, promotes the parts to the final
@@ -28,7 +30,7 @@ are deleted from the runner when the job ends.
    succeeds.
 6. Errors and timeouts fail closed. The JAR remains quarantined and is never
    listed to collaborators. No GitHub artifacts are created. The Actions cache
-   contains only public ClamAV signature databases, never uploads.
+   contains only public ClamAV databases and CVD-Update state, never uploads.
 
 The shared worker token is a bearer credential. Anyone who can modify the
 protected `main` workflow can access it during a run; prohibit direct pushes
@@ -86,8 +88,9 @@ Apply the RC78 migration and deploy the `nekronex-event-asset` Edge Function
 with JWT verification disabled at the gateway. The function validates normal
 users against Supabase Auth itself; the two worker-only actions require the
 separate 32+ character `NEKRONEX_EVENT_WORKER_TOKEN`. Without all required
-secrets or an active workflow, status remains unavailable and publication is
-blocked.
+secrets, an active workflow, and a successful scanner-health run for the current
+`main` revision within the last eight hours, status remains unavailable and
+publication is blocked.
 
 ## Testing
 
@@ -97,8 +100,11 @@ The scanner's unit tests use only Python's standard library:
 python -m unittest discover -s tests -v
 ```
 
-A real scan additionally requires `clamav`, `freshclam`, network access to
-ClamAV signature mirrors, and the Supabase Edge Function secrets above.
+A real scan additionally requires `clamav`, `cvdupdate==1.2.0`, DNS/network
+access to ClamAV signature services, and the Supabase Edge Function secrets above.
+The `scanner-health.yml` workflow verifies the CVD database and EICAR detection
+on every push to `main` and every four hours. Event uploads remain unavailable
+until this check succeeds.
 
 ## Resource and privacy limits
 
