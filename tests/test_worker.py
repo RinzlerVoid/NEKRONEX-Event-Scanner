@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -100,16 +101,17 @@ class WorkerTests(unittest.TestCase):
                 if command[1] == "update":
                     database_dir.mkdir(parents=True, exist_ok=True)
                     (database_dir / "main.cvd").write_bytes(b"main-signature-fixture")
-                    (database_dir / "daily.cvd").write_bytes(b"daily-signature-fixture")
+                    (database_dir / "daily.cvd").write_bytes((f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time())}".ljust(512).encode("ascii")))
                 return type("Result", (), {"returncode": 0, "stdout": "up to date", "stderr": ""})()
 
             with patch("scanner.worker.shutil.which", return_value="/venv/bin/cvd"), patch("scanner.worker._run_checked", side_effect=fake_run):
                 update_signatures(database_dir)
 
-            self.assertEqual(calls[0], ["/venv/bin/cvd", "config", "set", "--dbs-directory", str(database_dir)])
+            self.assertEqual(calls[0], ["/venv/bin/cvd", "config", "set", "--dbdir", str(database_dir)])
             self.assertEqual(calls[1], ["/venv/bin/cvd", "update"])
 
-    def test_cvdupdate_fails_closed_when_main_or_daily_database_is_missing(self):
+    @patch("scanner.worker._verified_system_signatures", return_value=None)
+    def test_cvdupdate_fails_closed_when_main_or_daily_database_is_missing(self, _fallback):
         with tempfile.TemporaryDirectory() as temp_dir:
             database_dir = Path(temp_dir) / "nekronex-clamav-db"
 
@@ -128,7 +130,7 @@ class WorkerTests(unittest.TestCase):
             database_dir = Path(temp_dir) / "nekronex-clamav-db"
             database_dir.mkdir(parents=True)
             (database_dir / "main.cvd").write_bytes(b"main-signature-fixture")
-            (database_dir / "daily.cvd").write_bytes(b"daily-signature-fixture")
+            (database_dir / "daily.cvd").write_bytes((f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time())}".ljust(512).encode("ascii")))
 
             def fake_run(command, **kwargs):
                 if command[1] == "update":
@@ -138,7 +140,8 @@ class WorkerTests(unittest.TestCase):
             with patch("scanner.worker.shutil.which", return_value="/venv/bin/cvd"), patch("scanner.worker._run_checked", side_effect=fake_run):
                 update_signatures(database_dir)
 
-    def test_cvdupdate_rate_limit_without_cache_fails_closed(self):
+    @patch("scanner.worker._verified_system_signatures", return_value=None)
+    def test_cvdupdate_rate_limit_without_cache_fails_closed(self, _fallback):
         with tempfile.TemporaryDirectory() as temp_dir:
             database_dir = Path(temp_dir) / "nekronex-clamav-db"
 
@@ -148,8 +151,95 @@ class WorkerTests(unittest.TestCase):
                 return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
             with patch("scanner.worker.shutil.which", return_value="/venv/bin/cvd"), patch("scanner.worker._run_checked", side_effect=fake_run):
-                with self.assertRaisesRegex(WorkerError, "CVDUPDATE_RATE_LIMITED"):
+                with self.assertRaises(WorkerError) as context:
                     update_signatures(database_dir)
+            self.assertEqual(context.exception.code, "CVDUPDATE_RATE_LIMITED")
+
+    def test_old_daily_header_is_rejected_despite_recent_mtime(self):
+        from scanner.worker import _has_recent_core_signatures
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "main.cvd").write_bytes(b"main")
+            (root / "daily.cvd").write_bytes(f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time()) - 72*3600}".ljust(512).encode("ascii"))
+            self.assertFalse(_has_recent_core_signatures(root))
+
+    def test_fallback_uses_only_verified_system_cvd(self):
+        from scanner.worker import _verified_system_signatures
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            system = root / "system"
+            system.mkdir()
+            (system / "main.cvd").write_bytes(b"main")
+            (system / "bytecode.cvd").write_bytes(b"bytecode")
+            (system / "daily.cvd").write_bytes(f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time())}".ljust(512).encode("ascii"))
+            with patch("scanner.worker.shutil.which", return_value="/usr/bin/sigtool"), patch(
+                "scanner.worker._run_checked", return_value=type("Result", (), {"returncode": 0, "stdout": "Verification OK.", "stderr": ""})()
+            ):
+                result = _verified_system_signatures(root / "cache", system)
+                self.assertIsNotNone(result)
+                self.assertTrue((result / "daily.cvd").is_file())
+            with patch("scanner.worker.shutil.which", return_value="/usr/bin/sigtool"), patch(
+                "scanner.worker._run_checked", return_value=type("Result", (), {"returncode": 1, "stdout": "Verification failed.", "stderr": ""})()
+            ):
+                self.assertIsNone(_verified_system_signatures(root / "cache", system))
+
+    @patch("scanner.worker._verified_system_signatures")
+    @patch("scanner.worker._update_cvd_signatures", side_effect=WorkerError("download failed", "CVDUPDATE_RATE_LIMITED"))
+    def test_cold_cache_recovery_selects_verified_directory(self, _update, fallback):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            fallback.return_value = root / "verified"
+            self.assertEqual(update_signatures(root / "cache"), root / "verified")
+
+    def test_reported_daily_version_comes_from_selected_database(self):
+        from scanner.worker import read_clamav_versions
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "daily.cvd").write_bytes(f"ClamAV-VDB:fixture:28198:100:90:md5:sig:builder:{int(time.time())}".ljust(512).encode("ascii"))
+            with patch("scanner.worker.shutil.which", return_value="/usr/bin/clamscan"), patch(
+                "scanner.worker._run_checked", return_value=type("Result", (), {"returncode": 0, "stdout": "ClamAV 1.5.4/12345", "stderr": ""})()
+            ) as run:
+                self.assertEqual(read_clamav_versions(root), ("1.5.4", "28198"))
+                self.assertEqual(run.call_args.args[0], ["/usr/bin/clamscan", "--database", str(root), "--version"])
+
+    def test_cvdupdate_failure_classifier_returns_only_fixed_codes(self):
+        from scanner.worker import _signature_update_failure_code
+        for output, expected in (
+            ("HTTP 429 Too Many Requests", "CVDUPDATE_RATE_LIMITED"),
+            ("403 Forbidden", "CVDUPDATE_BLOCKED"),
+            ("temporary failure in name resolution", "CVDUPDATE_DNS"),
+            ("connection timeout", "CVDUPDATE_TIMEOUT"),
+            ("arbitrary private mirror response", "CVDUPDATE_EXIT_NONZERO"),
+        ):
+            result = type("Result", (), {"returncode": 7, "stdout": "", "stderr": output})()
+            self.assertEqual(_signature_update_failure_code(result), expected)
+
+    def test_worker_reports_only_allowlisted_scanner_diagnostics(self):
+        from scanner.worker import run_worker
+        captured = {}
+        def capture_result(endpoint, token, worker_ref, payload):
+            captured.update(payload)
+            return {"accepted": True, "status": "error"}
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {
+            "NEKRONEX_EVENT_FUNCTION_URL": "https://wxkuqkdntlgfqftxpgou.supabase.co/functions/v1/nekronex-event-asset",
+            "NEKRONEX_EVENT_WORKER_TOKEN": "a" * 48,
+            "RUNNER_TEMP": temp_dir,
+        }, clear=True), patch("scanner.worker.download_quarantine_asset", return_value=("b" * 64, 12, "fabric", [])), patch(
+            "scanner.worker.validate_event_jar"
+        ), patch("scanner.worker.update_signatures", side_effect=WorkerError("private details must not escape", "CVDUPDATE_RATE_LIMITED")), patch(
+            "scanner.worker.post_result", side_effect=capture_result
+        ):
+            self.assertEqual(run_worker("b1234567-1234-1234-1234-123456789012"), 2)
+
+        self.assertEqual(captured.get("verdict"), "error")
+        self.assertEqual(captured.get("errorStage"), "signature_update")
+        self.assertEqual(captured.get("errorCode"), "CVDUPDATE_RATE_LIMITED")
+        self.assertNotIn("private details", repr(captured))
+
+    def test_worker_error_rejects_unknown_diagnostic_codes(self):
+        error = WorkerError("do not expose", "UNSAFE_RAW_ERROR")
+        self.assertEqual(error.code, "WORKER_ERROR")
 
     def test_eicar_self_test_requires_exact_eicar_signature(self):
         with tempfile.TemporaryDirectory() as temp_dir:
