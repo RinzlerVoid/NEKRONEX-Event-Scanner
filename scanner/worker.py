@@ -35,8 +35,28 @@ CHUNK_BYTES = 1024 * 1024
 EICAR_B64 = "WDVPIVAlQEFQWzRcUFpYNTQoUF4pN0NDKTd9JEVJQ0FSLVNUQU5EQVJELUFOVElWSVJVUy1URVNULUZJTEUhJEgrSCo="
 
 
+SAFE_ERROR_STAGES = {
+    "configuration", "download", "jar_validation", "signature_update",
+    "engine_version", "eicar_self_test", "virus_scan", "result_report",
+}
+
+SAFE_ERROR_CODES = {
+    "WORKER_ERROR", "CONFIG_INVALID", "ENDPOINT_UNREACHABLE", "DOWNLOAD_FAILED",
+    "DOWNLOAD_INVALID_METADATA", "DOWNLOAD_HASH_MISMATCH", "JAR_REJECTED",
+    "CVDUPDATE_NOT_INSTALLED", "CVDUPDATE_CONFIG_FAILED", "CVDUPDATE_TIMEOUT",
+    "CVDUPDATE_RATE_LIMITED", "CVDUPDATE_BLOCKED", "CVDUPDATE_DNS",
+    "CVDUPDATE_EXIT_NONZERO", "CLAMAV_DATABASE_MISSING", "CLAMAV_NOT_INSTALLED",
+    "CLAMAV_VERSION_FAILED", "EICAR_SELF_TEST_FAILED", "CLAMAV_SCAN_FAILED",
+    "CLAMAV_SCAN_TIMEOUT", "RESULT_REJECTED", "UNEXPECTED_WORKER_ERROR",
+}
+
+
 class WorkerError(Exception):
-    pass
+    """Safe worker failure carrying only a server-allow-listed diagnostic code."""
+
+    def __init__(self, message: str, code: str = "WORKER_ERROR") -> None:
+        super().__init__(message)
+        self.code = code if code in SAFE_ERROR_CODES else "WORKER_ERROR"
 
 
 def _request_json(url: str, token: str, payload: dict[str, Any], timeout: int = 30) -> tuple[int, dict[str, Any]]:
@@ -67,7 +87,7 @@ def _request_json(url: str, token: str, payload: dict[str, Any], timeout: int = 
             parsed = {}
         return exc.code, parsed if isinstance(parsed, dict) else {}
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise WorkerError("The private scanner endpoint could not be reached") from exc
+        raise WorkerError("The private scanner endpoint could not be reached", "ENDPOINT_UNREACHABLE") from exc
 
 
 def download_quarantine_asset(endpoint: str, token: str, worker_ref: str, destination: Path) -> tuple[str, int, str, list[dict[str, Any]]]:
@@ -87,7 +107,7 @@ def download_quarantine_asset(endpoint: str, token: str, worker_ref: str, destin
     try:
         with urllib.request.urlopen(request, timeout=150) as response:
             if response.status != 200:
-                raise WorkerError("The quarantine download was rejected")
+                raise WorkerError("The quarantine download was rejected", "DOWNLOAD_FAILED")
             declared = response.headers.get("content-length", "")
             expected_sha = response.headers.get("x-nekronex-sha256", "").lower()
             loader = response.headers.get("x-nekronex-loader", "").lower()
@@ -142,13 +162,13 @@ def download_quarantine_asset(endpoint: str, token: str, worker_ref: str, destin
             return actual_sha, total, loader, part_hashes
     except urllib.error.HTTPError as exc:
         if exc.code in {401, 403, 404, 409, 422}:
-            raise WorkerError("The quarantine download was not authorized or is no longer pending") from exc
-        raise WorkerError("The quarantine download failed") from exc
+            raise WorkerError("The quarantine download was not authorized or is no longer pending", "DOWNLOAD_FAILED") from exc
+        raise WorkerError("The quarantine download failed", "DOWNLOAD_FAILED") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise WorkerError("The quarantine download failed") from exc
+        raise WorkerError("The quarantine download failed", "DOWNLOAD_FAILED") from exc
 
 
-def _run_checked(command: list[str], timeout: int, generic_error: str) -> subprocess.CompletedProcess[str]:
+def _run_checked(command: list[str], timeout: int, generic_error: str, error_code: str = "WORKER_ERROR") -> subprocess.CompletedProcess[str]:
     # Never pass the worker bearer token or private endpoint URL to ClamAV
     # subprocesses. The Python process uses them only for the authenticated
     # Edge Function requests; antivirus binaries receive a minimal clean env.
@@ -157,7 +177,7 @@ def _run_checked(command: list[str], timeout: int, generic_error: str) -> subpro
     try:
         result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=timeout, env=child_env)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise WorkerError(generic_error) from exc
+        raise WorkerError(generic_error, error_code) from exc
     return result
 
 
@@ -173,45 +193,97 @@ def _signature_update_failure_code(result: subprocess.CompletedProcess[str]) -> 
         return "CVDUPDATE_DNS"
     if "timed out" in output or "timeout" in output:
         return "CVDUPDATE_TIMEOUT"
-    return f"CVDUPDATE_EXIT_{abs(int(result.returncode))}"
+    return "CVDUPDATE_EXIT_NONZERO"
+
+
+def _daily_signature_header(path: Path) -> tuple[int, int] | None:
+    """Read the official 512-byte CVD/CLD header, not the mutable file mtime."""
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(512).decode("ascii").strip("\x00 ")
+        fields = header.split(":")
+        if len(fields) != 9 or fields[0] != "ClamAV-VDB":
+            return None
+        version, built_at = int(fields[2]), int(fields[8])
+        return (version, built_at) if version > 0 and built_at > 0 else None
+    except (OSError, UnicodeError, ValueError):
+        return None
 
 
 def _has_recent_core_signatures(database_dir: Path, max_age_seconds: int = 48 * 60 * 60) -> bool:
-    now = time.time()
-    for name in ("main", "daily"):
-        candidates = [database_dir / f"{name}.{extension}" for extension in ("cvd", "cld")]
-        existing = next((path for path in candidates if path.is_file()), None)
-        if existing is None:
-            return False
-        try:
-            if now - existing.stat().st_mtime > max_age_seconds:
-                return False
-        except OSError:
-            return False
-    return True
+    # main is intentionally long-lived. The daily database, not a refreshed
+    # cache timestamp, proves freshness. ClamAV still validates files on load.
+    if not any((database_dir / f"main.{ext}").is_file() for ext in ("cvd", "cld")):
+        return False
+    daily = [database_dir / f"daily.{ext}" for ext in ("cvd", "cld")]
+    headers = [_daily_signature_header(path) for path in daily if path.is_file()]
+    if len(headers) != 1 or headers[0] is None:
+        return False
+    age = time.time() - headers[0][1]
+    return 0 <= age <= max_age_seconds
 
 
-def update_signatures(database_dir: Path) -> None:
+def _verified_system_signatures(database_dir: Path, system_dir: Path = Path("/var/lib/clamav")) -> Path | None:
+    """Cold-cache recovery using only installed, signed official CVD files.
+    Never download via an alternate URL or bypass the real EICAR test.
+    """
+    sigtool = shutil.which("sigtool")
+    if not sigtool or not _has_recent_core_signatures(system_dir):
+        return None
+    required = [system_dir / name for name in ("main.cvd", "daily.cvd")]
+    if not all(path.is_file() and not path.is_symlink() for path in required):
+        return None
+    bytecode = system_dir / "bytecode.cvd"
+    if not bytecode.is_file() or bytecode.is_symlink():
+        return None
+    files = required + [bytecode]
+    # The runner-owned staging directory is distinct from the CVD-Update cache.
+    staged = Path(tempfile.mkdtemp(prefix="nekronex-clamav-system-", dir=database_dir.parent))
+    accepted = False
+    try:
+        for path in files:
+            destination = staged / path.name
+            shutil.copy2(path, destination)
+            result = _run_checked([sigtool, "--info", str(destination)], 90,
+                                  "System database verification failed", "CLAMAV_DATABASE_MISSING")
+            if result.returncode != 0 or "Verification OK" not in (result.stdout or ""):
+                return None
+        if _has_recent_core_signatures(staged):
+            print("NEKRONEX using recent verified system CVD signatures; EICAR still required", file=sys.stderr)
+            accepted = True
+            return staged
+        return None
+    except (OSError, WorkerError):
+        return None
+    finally:
+        # Unsuccessful staging must not be consumed or cached.
+        if not accepted:
+            shutil.rmtree(staged, ignore_errors=True)
+
+
+def _update_cvd_signatures(database_dir: Path) -> None:
     cvd = shutil.which("cvd")
     if not cvd:
-        raise WorkerError("Cisco Talos cvdupdate is not installed")
+        raise WorkerError("Cisco Talos cvdupdate is not installed", "CVDUPDATE_NOT_INSTALLED")
     database_dir.mkdir(parents=True, exist_ok=True)
 
     # cvdupdate uses DNS version checks and retains state/cooldown in
     # $HOME/.cvdupdate. GitHub Actions caches that state together with the
     # CVD database, avoiding cold downloads from shared cloud runner IPs.
     configured = _run_checked(
-        [cvd, "config", "set", "--dbs-directory", str(database_dir)],
+        [cvd, "config", "set", "--dbdir", str(database_dir)],
         timeout=30,
-        generic_error="CVDUPDATE_CONFIG_TIMEOUT",
+        generic_error="CVD-Update configuration failed",
+        error_code="CVDUPDATE_CONFIG_FAILED",
     )
     if configured.returncode != 0:
-        raise WorkerError(f"ClamAV database configuration failed ({_signature_update_failure_code(configured)})")
+        raise WorkerError("ClamAV database configuration failed", "CVDUPDATE_CONFIG_FAILED")
 
     result = _run_checked(
         [cvd, "update"],
         timeout=900,
-        generic_error="CVDUPDATE_UPDATE_TIMEOUT",
+        generic_error="CVD-Update update timed out",
+        error_code="CVDUPDATE_TIMEOUT",
     )
     if result.returncode != 0:
         failure_code = _signature_update_failure_code(result)
@@ -221,34 +293,54 @@ def update_signatures(database_dir: Path) -> None:
         if _has_recent_core_signatures(database_dir):
             print(f"NEKRONEX CVD-Update deferred ({failure_code}); using recent cached signatures", file=sys.stderr)
         else:
-            raise WorkerError(f"ClamAV signature update failed ({failure_code})")
+            raise WorkerError("ClamAV signature update failed", failure_code)
 
-    for name in ("main", "daily"):
-        if not any((database_dir / f"{name}.{extension}").is_file() for extension in ("cvd", "cld")):
-            raise WorkerError(f"ClamAV signature database is missing: {name}")
+    if not _has_recent_core_signatures(database_dir):
+        raise WorkerError("ClamAV core signature database is missing, invalid or stale", "CLAMAV_DATABASE_MISSING")
 
 
-def read_clamav_versions() -> tuple[str, str]:
+def update_signatures(database_dir: Path) -> Path:
+    database_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _update_cvd_signatures(database_dir)
+        return database_dir
+    except WorkerError as exc:
+        # Only use a previously verified, genuinely current official database.
+        # A download failure without such a database still fails closed.
+        if _has_recent_core_signatures(database_dir):
+            print(f"NEKRONEX CVD-Update deferred ({exc.code}); using recent cached signatures", file=sys.stderr)
+            return database_dir
+        fallback = _verified_system_signatures(database_dir)
+        if fallback is not None:
+            return fallback
+        raise
+
+
+def read_clamav_versions(database_dir: Path) -> tuple[str, str]:
     clamscan = shutil.which("clamscan")
     if not clamscan:
-        raise WorkerError("ClamAV scanner is not installed")
-    result = _run_checked([clamscan, "--version"], timeout=10, generic_error="ClamAV version check failed")
+        raise WorkerError("ClamAV scanner is not installed", "CLAMAV_NOT_INSTALLED")
+    result = _run_checked([clamscan, "--database", str(database_dir), "--version"], timeout=10, generic_error="ClamAV version check failed", error_code="CLAMAV_VERSION_FAILED")
     if result.returncode != 0:
-        raise WorkerError("ClamAV version check failed")
+        raise WorkerError("ClamAV version check failed", "CLAMAV_VERSION_FAILED")
     line = (result.stdout or result.stderr).strip().splitlines()[0] if (result.stdout or result.stderr).strip() else ""
     if not line.startswith("ClamAV "):
-        raise WorkerError("ClamAV returned an unexpected version string")
+        raise WorkerError("ClamAV returned an unexpected version string", "CLAMAV_VERSION_FAILED")
     version = line.removeprefix("ClamAV ").strip()
-    engine, separator, signatures = version.partition("/")
-    if not engine or not separator or not signatures:
-        raise WorkerError("ClamAV signature version is unavailable")
-    return engine[:80], signatures[:120]
+    engine = version.partition("/")[0]
+    if not engine:
+        raise WorkerError("ClamAV signature version is unavailable", "CLAMAV_VERSION_FAILED")
+    daily = next((header for ext in ("cvd", "cld")
+                  if (header := _daily_signature_header(database_dir / f"daily.{ext}")) is not None), None)
+    if daily is None:
+        raise WorkerError("ClamAV signature version is unavailable", "CLAMAV_VERSION_FAILED")
+    return engine[:80], str(daily[0])
 
 
 def run_eicar_self_test(database_dir: Path) -> None:
     clamscan = shutil.which("clamscan")
     if not clamscan:
-        raise WorkerError("ClamAV scanner is not installed")
+        raise WorkerError("ClamAV scanner is not installed", "CLAMAV_NOT_INSTALLED")
     payload = base64.b64decode(EICAR_B64, validate=True)
     with tempfile.NamedTemporaryFile(prefix="nekronex-clamav-selftest-", suffix=".txt", delete=False) as stream:
         path = Path(stream.name)
@@ -258,10 +350,11 @@ def run_eicar_self_test(database_dir: Path) -> None:
             [clamscan, "--database", str(database_dir), "--infected", "--no-summary", "--stdout", str(path)],
             timeout=90,
             generic_error="ClamAV self-test failed",
+            error_code="EICAR_SELF_TEST_FAILED",
         )
         report = (result.stdout or "") + (result.stderr or "")
         if result.returncode != 1 or "Eicar-Test-Signature FOUND" not in report:
-            raise WorkerError("ClamAV EICAR self-test did not produce the expected signature")
+            raise WorkerError("ClamAV EICAR self-test did not produce the expected signature", "EICAR_SELF_TEST_FAILED")
     finally:
         path.unlink(missing_ok=True)
 
@@ -269,7 +362,7 @@ def run_eicar_self_test(database_dir: Path) -> None:
 def scan_file(path: Path, database_dir: Path) -> str:
     clamscan = shutil.which("clamscan")
     if not clamscan:
-        raise WorkerError("ClamAV scanner is not installed")
+        raise WorkerError("ClamAV scanner is not installed", "CLAMAV_NOT_INSTALLED")
     command = [
         clamscan,
         "--database", str(database_dir),
@@ -278,20 +371,20 @@ def scan_file(path: Path, database_dir: Path) -> str:
         "--max-recursion=16", "--alert-encrypted=yes", "--scan-archive=yes",
         str(path),
     ]
-    result = _run_checked(command, timeout=1200, generic_error="ClamAV scan timed out or failed")
+    result = _run_checked(command, timeout=1200, generic_error="ClamAV scan timed out or failed", error_code="CLAMAV_SCAN_TIMEOUT")
     if result.returncode == 0:
         return "clean"
     if result.returncode == 1:
         return "infected"
     # Do not include raw ClamAV output or detected paths/signatures in logs.
-    raise WorkerError("ClamAV could not complete the scan")
+    raise WorkerError("ClamAV could not complete the scan", "CLAMAV_SCAN_FAILED")
 
 
 def post_result(endpoint: str, token: str, worker_ref: str, payload: dict[str, Any]) -> dict[str, Any]:
     body = {"action": "worker-result", "workerRef": worker_ref, **payload}
     status, response = _request_json(endpoint, token, body)
     if status not in {200, 202} or response.get("accepted") is not True:
-        raise WorkerError("Supabase did not accept the scanner result")
+        raise WorkerError("Supabase did not accept the scanner result", "RESULT_REJECTED")
     return response
 
 
@@ -301,7 +394,7 @@ def validate_worker_configuration(endpoint: str, token: str) -> None:
             or parsed_endpoint.path != "/functions/v1/nekronex-event-asset"
             or parsed_endpoint.username or parsed_endpoint.password or parsed_endpoint.port
             or parsed_endpoint.query or parsed_endpoint.fragment or len(token) < 32):
-        raise WorkerError("The private scanner endpoint configuration is missing")
+        raise WorkerError("The private scanner endpoint configuration is missing", "CONFIG_INVALID")
 
 
 def run_healthcheck() -> int:
@@ -311,15 +404,17 @@ def run_healthcheck() -> int:
     database_dir = runner_temp / "nekronex-clamav-db"
     stage = "signature_update"
     try:
-        update_signatures(database_dir)
+        database_dir = update_signatures(database_dir)
         stage = "engine_version"
-        engine, signatures = read_clamav_versions()
+        engine, signatures = read_clamav_versions(database_dir)
         stage = "eicar_self_test"
         run_eicar_self_test(database_dir)
         print(f"NEKRONEX scanner health passed: engine={engine}; signatures={signatures}")
         return 0
     except Exception as exc:
-        print(f"NEKRONEX scanner health failed: stage={stage}; exception={type(exc).__name__}", file=sys.stderr)
+        code = exc.code if isinstance(exc, WorkerError) else "UNEXPECTED_WORKER_ERROR"
+        safe_stage = stage if stage in SAFE_ERROR_STAGES else "configuration"
+        print(f"NEKRONEX scanner health failed: stage={safe_stage}; code={code}", file=sys.stderr)
         return 2
 
 
@@ -351,18 +446,18 @@ def run_worker(worker_ref: str) -> int:
                 validate_event_jar(str(jar_path), loader)
             except ScanRejected:
                 result_payload = {**common, "verdict": "rejected"}
-                stage = "result_post"
+                stage = "result_report"
                 accepted = post_result(endpoint, token, worker_ref, result_payload)
                 print(f"NEKRONEX scan completed: verdict={accepted.get('status', 'rejected')}")
                 return 0
 
             stage = "signature_update"
-            update_signatures(database_dir)
+            database_dir = update_signatures(database_dir)
             stage = "engine_version"
-            engine, signatures = read_clamav_versions()
+            engine, signatures = read_clamav_versions(database_dir)
             stage = "eicar_self_test"
             run_eicar_self_test(database_dir)
-            stage = "clamav_scan"
+            stage = "virus_scan"
             verdict = scan_file(jar_path, database_dir)
             result_payload = {
                 **common,
@@ -370,18 +465,24 @@ def run_worker(worker_ref: str) -> int:
                 "engineVersion": engine,
                 "signatureVersion": signatures,
             }
-            stage = "result_post"
+            stage = "result_report"
             accepted = post_result(endpoint, token, worker_ref, result_payload)
             print(f"NEKRONEX scan completed: verdict={accepted.get('status', verdict)}")
             return 0
         except Exception as exc:
-            # Report a fail-closed transient error where possible; raw exception
-            # messages are intentionally not written to public workflow logs.
+            # Report only a fixed stage/code pair; never send raw exceptions,
+            # paths, JAR names, URLs, worker references or subprocess output.
+            code = exc.code if isinstance(exc, WorkerError) else "UNEXPECTED_WORKER_ERROR"
+            safe_stage = stage if stage in SAFE_ERROR_STAGES else "result_report"
             try:
-                post_result(endpoint, token, worker_ref, {"verdict": "error"})
+                post_result(endpoint, token, worker_ref, {
+                    "verdict": "error",
+                    "errorStage": safe_stage,
+                    "errorCode": code,
+                })
             except Exception:
                 pass
-            print(f"NEKRONEX scan failed: stage={stage}; exception={type(exc).__name__}", file=sys.stderr)
+            print(f"NEKRONEX scan failed: stage={safe_stage}; code={code}", file=sys.stderr)
             return 2
 
 
@@ -397,7 +498,7 @@ def main() -> int:
     try:
         return run_worker(args.asset_ref)
     except WorkerError as exc:
-        print("NEKRONEX scan failed: stage=configuration; exception=WorkerError", file=sys.stderr)
+        print(f"NEKRONEX scan failed: stage=configuration; code={exc.code}", file=sys.stderr)
         return 2
 
 

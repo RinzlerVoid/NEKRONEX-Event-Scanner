@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 import zipfile
@@ -77,7 +78,9 @@ class JarValidatorTests(unittest.TestCase):
             validate_event_jar(str(path), "vanilla")
 
     def test_corrupt_jar_is_rejected(self) -> None:
-        path = Path(tempfile.mkstemp(prefix="nekronex-corrupt-", suffix=".jar")[1])
+        descriptor, temporary_path = tempfile.mkstemp(prefix="nekronex-corrupt-", suffix=".jar")
+        os.close(descriptor)
+        path = Path(temporary_path)
         path.write_bytes(b"not a zip archive")
         self.addCleanup(path.unlink, missing_ok=True)
         with self.assertRaises(ScanRejected):
